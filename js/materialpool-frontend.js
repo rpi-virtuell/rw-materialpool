@@ -114,7 +114,9 @@ jQuery(document).ready(function(){
             jQuery("#vorschlag-url").val('');
             jQuery("#vorschlag-title").val('');
             jQuery("#vorschlag-beschreibung").val('');
-        })
+        }).fail(function(xhr) {
+            jQuery('.materialpool-vorschlag-hinweis').html('Der Vorschlag konnte leider nicht gesendet werden (Fehler ' + xhr.status + '). Bitte versuche es später erneut.');
+        });
     })
 });
 
@@ -183,6 +185,17 @@ jQuery(document).ready(function(){
         }
         var ret;
 
+        // Hide the full-screen loading mask once BOTH requests have finished – also on error.
+        // (Without this, a failed request, e.g. HTTP 400 "0" for logged-out users, leaves the
+        // mask covering the page and the "Vorschlagen" button can no longer be clicked.)
+        var pending = 2;
+        var requestDone = function() {
+            pending--;
+            if ( pending <= 0 ) {
+                jQuery.hideLoading();
+            }
+        };
+
         // url exists?
         var data = {
             'action': 'mp_check_url',
@@ -193,11 +206,21 @@ jQuery(document).ready(function(){
 
             ret = response;
             if ( ret != ''  ) {
-                var obj = jQuery.parseJSON( ret );
-                if ( obj.status == 'exists' ) {
+                var obj = null;
+                try { obj = JSON.parse( ret ); } catch (e) { obj = null; }
+                if ( obj && obj.status == 'exists' ) {
 
                     jQuery("#vorschlag-url").val('');
                     jQuery("#vorschlag-url").focus();
+
+                    // jQuery UI Dialog is not loaded on the frontend: show the hint inline instead.
+                    if ( typeof jQuery.fn.dialog !== 'function' ) {
+                        jQuery('.materialpool-vorschlag-hinweis').html(
+                            "Diese URL wurde schon erfasst unter diesem <a target='_blank' href='" + obj.material_url + "'>Material</a>."
+                        );
+                        jQuery.hideLoading();
+                        return;
+                    }
 
                     jQuery("body").append("<div id='" + obj.status + "' title='Hinweis'>" +
                         "<p align='center'>Diese URL wurde schon erfasst unter diesem <a  target='_blank' href='" + obj.material_url + "'>Material</a>.</p>" +
@@ -229,7 +252,7 @@ jQuery(document).ready(function(){
                 }
 
             }
-        });
+        }).always(requestDone);
 
 
 
@@ -244,8 +267,9 @@ jQuery(document).ready(function(){
         jQuery.post(ajaxurl, data, function(response) {
             var text;
             html = response;
-            if ( html.trim() != ''  ) {
-                var $obj = jQuery.parseJSON( html );
+            if ( typeof html === 'string' && html.trim() != ''  ) {
+                var $obj = null;
+                try { $obj = JSON.parse( html ); } catch (e) { $obj = null; }
                 //text = $obj.description + "\n\n" + jQuery("#vorschlag-beschreibung").val();
                 console.log($obj);
                 if($obj != null && ($obj.title || $obj.description)){
@@ -268,8 +292,7 @@ jQuery(document).ready(function(){
                 }
 
             }
-            jQuery.hideLoading();
-        });
+        }).always(requestDone);
 
     })
 });

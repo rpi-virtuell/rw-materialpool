@@ -320,7 +320,9 @@ class Materialpool {
         add_action( 'wp_ajax_mp_get_html',  array( 'Materialpool', 'my_action_callback_mp_get_html' ) );
 		add_action( 'wp_ajax_mp_get_screenshot',  array( 'Materialpool', 'my_action_callback_mp_get_screenshot' ) );
         add_action( 'wp_ajax_mp_get_description',  array( 'Materialpool', 'my_action_callback_mp_get_description' ) );
+        add_action( 'wp_ajax_nopriv_mp_get_description',  array( 'Materialpool', 'my_action_callback_mp_get_description' ) );
         add_action( 'wp_ajax_mp_check_url',  array( 'Materialpool', 'my_action_callback_mp_check_url' ) );
+        add_action( 'wp_ajax_nopriv_mp_check_url',  array( 'Materialpool', 'my_action_callback_mp_check_url' ) );
         add_action( 'wp_ajax_mp_check_material_title',  array( 'Materialpool', 'my_action_callback_mp_check_material_title' ) );
         add_action( 'wp_ajax_mp_check_organisation_title',  array( 'Materialpool', 'my_action_callback_mp_check_organisation_title' ) );
         add_action( 'wp_ajax_mp_add_thema',  array( 'Materialpool', 'my_action_callback_mp_add_thema' ) );
@@ -875,10 +877,15 @@ class Materialpool {
     public static function my_action_callback_mp_get_description() {
         global $wpdb;
 
-        $url =  esc_url_raw( $_POST['site'] );
-        $id =  (int) $_POST['post-id'];
+        $url =  esc_url_raw( isset( $_POST['site'] ) ? wp_unslash( $_POST['site'] ) : '' );
+        $id =  isset( $_POST['post-id'] ) ? (int) $_POST['post-id'] : 0;
+        if ( $url === '' ) {
+            wp_die();
+        }
         $anzahl = $wpdb->get_col( $wpdb->prepare( "SELECT count( meta_id ) as anzahl  FROM  $wpdb->postmeta WHERE meta_key = %s and meta_value = %s and post_id = %d", 'material_url', $url, $id) );
         if ( is_array( $anzahl ) && $anzahl[ 0 ] == 0 ) {
+            $data = null;
+            $xpath = null;
             $title = '';
             $description = '';
             $keywords = '';
@@ -888,8 +895,10 @@ class Materialpool {
                 'user-agent' => 'Mozilla/5.0 (compatible; Materialpool; +' . home_url() . ')',
                 'timeout' => 10,
                 'sslverify' => false,
+                'limit_response_size' => 2 * MB_IN_BYTES,
             );
-            $response = wp_remote_get($url, $args);
+            // Logged-out visitors can call this too: then refuse localhost/private-network targets.
+            $response = is_user_logged_in() ? wp_remote_get( $url, $args ) : wp_safe_remote_get( $url, $args );
             if (!is_wp_error($response)) {
 	            $encoding = mb_detect_encoding( $response['body'] );
 	            if ( $encoding != 'UTF-8' ) {
@@ -938,7 +947,7 @@ class Materialpool {
                     }
                 }
                 $titleNode = $xpath->query('//title');
-                if ($title == '') {
+                if ( $title == '' && $titleNode && $titleNode->length > 0 ) {
                     $title = $titleNode->item(0)->textContent;
                 }
                 $data = array(
@@ -962,8 +971,8 @@ class Materialpool {
      */
     public static function my_action_callback_mp_check_url() {
         global $wpdb;
-        $url =  esc_url_raw( $_POST['site'] ) ;
-        $id =  (int) $_POST['post-id'];
+        $url =  esc_url_raw( isset( $_POST['site'] ) ? wp_unslash( $_POST['site'] ) : '' ) ;
+        $id =  isset( $_POST['post-id'] ) ? (int) $_POST['post-id'] : 0;
 
         $anzahl = $wpdb->get_col( $wpdb->prepare( "SELECT count( meta_id ) as anzahl  FROM  $wpdb->postmeta pm, $wpdb->posts p  WHERE pm.meta_key = %s and pm.meta_value = %s and pm.post_id != %d  and pm.post_id= p.ID and p.post_status = 'publish' ", 'material_url', $url, $id) );
         if ( is_array( $anzahl ) && $anzahl[ 0 ] == 0 ) {
@@ -971,7 +980,8 @@ class Materialpool {
                 'status' => "ok"
             );
         } else {
-            $post_id = $wpdb->get_var( $wpdb->prepare( "SELECT post_id   FROM  $wpdb->postmeta WHERE meta_key = %s and meta_value = %s", 'material_url', $url) );
+            // Link the *published* material (the count above only counts published ones).
+            $post_id = $wpdb->get_var( $wpdb->prepare( "SELECT pm.post_id FROM $wpdb->postmeta pm INNER JOIN $wpdb->posts p ON p.ID = pm.post_id WHERE pm.meta_key = %s AND pm.meta_value = %s AND pm.post_id != %d AND p.post_status = 'publish' LIMIT 1", 'material_url', $url, $id ) );
             $data = array(
                 'status' => "exists",
                 'material_url' => get_permalink( $post_id )
@@ -1258,10 +1268,22 @@ class Materialpool {
         $user = sanitize_textarea_field( $_POST['user'] );
         $email = sanitize_email( $_POST['email'] );
 	    $description = '';
-        $anzahl = $wpdb->get_col( $wpdb->prepare( "SELECT count( meta_id ) as anzahl  FROM  $wpdb->postmeta WHERE meta_key = %s and meta_value = %s", 'material_url', $url) );
-        if ( is_array( $anzahl ) && $anzahl[ 0 ] == 0 ) {
+        // Look for an existing material with this URL. Trashed posts don't count;
+        // a published one is preferred over pending suggestions/drafts.
+        $existing = $wpdb->get_row( $wpdb->prepare(
+            "SELECT p.ID, p.post_status FROM $wpdb->postmeta pm
+             INNER JOIN $wpdb->posts p ON p.ID = pm.post_id
+             WHERE pm.meta_key = %s AND pm.meta_value = %s
+               AND p.post_type = 'material'
+               AND p.post_status NOT IN ( 'trash', 'auto-draft', 'inherit' )
+             ORDER BY ( p.post_status = 'publish' ) DESC, p.ID ASC
+             LIMIT 1",
+            'material_url', $url
+        ) );
+        if ( ! $existing ) {
             remove_action( 'save_post', array( 'Materialpool_Material', 'generate_title') );
-	        //$title = '';
+	        $title = '';
+	        $data  = array( 'title' => '', 'description' => '', 'keywords' => '', 'image' => '' );
 	        $keywords = '';
 	        $image = '';
 
@@ -1269,10 +1291,12 @@ class Materialpool {
 		        'user-agent' => 'Mozilla/5.0 (compatible; Materialpool; +' . home_url() . ')',
 		        'timeout' => 30,
 		        'sslverify' => false,
+		        'limit_response_size' => 2 * MB_IN_BYTES,
 	        );
-	        $response = wp_remote_get($url, $args);
+	        // wp_safe_remote_get refuses localhost/private-network targets (endpoint is public).
+	        $response = wp_safe_remote_get($url, $args);
 	        if (!is_wp_error($response)) {
-		        $body = $response['body'];
+		        $body = wp_remote_retrieve_body( $response );
 
 		        libxml_use_internal_errors(true);
 		        $doc = new DomDocument();
@@ -1316,8 +1340,8 @@ class Materialpool {
 			        }
 		        }
 		        $titleNode = $xpath->query('//title');
-		        if ($title == '') {
-			        $title = $titleNode->item(0)->textContent;
+		        if ( $title == '' && $titleNode && $titleNode->length > 0 ) {
+			        $title = trim( $titleNode->item(0)->textContent );
 		        }
 		        if ( $title == '' ) {
 			        $title = $title_post;
@@ -1337,7 +1361,13 @@ class Materialpool {
 			        'image' => $image,
 		        );
 	        } else {
-	            echo "wperror";
+		        // Page could not be fetched: keep what the visitor entered.
+		        $data = array(
+			        'title'       => $title_post !== '' ? $title_post : __( 'Der Titel der Webseite konnte nicht automatisch ermittelt werden', Materialpool::$textdomain ),
+			        'description' => $description_post,
+			        'keywords'    => '',
+			        'image'       => '',
+		        );
             }
 
 	        //var_dump($data);die();
@@ -1358,11 +1388,13 @@ class Materialpool {
 
             $data = "Vielen Dank f&uuml;r ihren Vorschlag. Ihr Materialvorschlag wird nun Redaktionell geprüft.";
 
-        } else {
-            $post_id = $wpdb->get_var( $wpdb->prepare( "SELECT post_id   FROM  $wpdb->postmeta WHERE meta_key = %s and meta_value = %s", 'material_url', $url) );
+        } elseif ( $existing->post_status === 'publish' ) {
             $data = "Vielen Dank f&uuml;r ihren Vorschlag. Das <a href='";
-            $data .= get_permalink( $post_id );
+            $data .= esc_url( get_permalink( $existing->ID ) );
             $data .= "'>Material</a> befindet sich bereits im Materialpool.";
+        } else {
+            // Exists only as suggestion/draft – not publicly reachable, so don't link to it.
+            $data = "Vielen Dank f&uuml;r ihren Vorschlag. Dieses Material wurde bereits vorgeschlagen und wird derzeit redaktionell gepr&uuml;ft.";
         }
         echo ( apply_filters( 'materialpool-ajax-add-proposal', $data  ) );
         wp_die();
@@ -1892,9 +1924,17 @@ class Materialpool {
      * Register and enqueue style sheet.
      */
     public static function register_frontend_plugin_styles() {
-        wp_enqueue_script( 'rw-materialpool-js', Materialpool::$plugin_url . 'js/materialpool-frontend.js' );
-	    wp_enqueue_script( 'rw-materialpool-js-jq-loading', Materialpool::$plugin_url . 'js/jquery.loading.min.js' );
-	    wp_enqueue_script( 'rw-materialpool-js-loading', Materialpool::$plugin_url . 'js/loading.min.js' );
+	    // All frontend scripts depend on jQuery – declare it so WordPress loads jQuery first.
+	    wp_enqueue_script( 'rw-materialpool-js-loading', Materialpool::$plugin_url . 'js/loading.min.js', array(), self::$plugin_version, true );
+	    wp_enqueue_script( 'rw-materialpool-js-jq-loading', Materialpool::$plugin_url . 'js/jquery.loading.min.js', array( 'jquery' ), self::$plugin_version, true );
+        // filemtime as version so every deploy busts browser/CDN caches.
+        wp_enqueue_script( 'rw-materialpool-js', Materialpool::$plugin_url . 'js/materialpool-frontend.js', array( 'jquery', 'rw-materialpool-js-jq-loading' ), filemtime( self::$plugin_base_dir . 'js/materialpool-frontend.js' ), true );
+	    // ajaxurl only exists in wp-admin; provide it (and mp_ajaxurl) on the frontend.
+	    wp_add_inline_script(
+		    'rw-materialpool-js',
+		    'window.ajaxurl = window.ajaxurl || ' . wp_json_encode( admin_url( 'admin-ajax.php' ) ) . '; window.mp_ajaxurl = window.mp_ajaxurl || window.ajaxurl;',
+		    'before'
+	    );
         if (is_user_logged_in() ) {
 	        wp_enqueue_script( 'dexie-js', Materialpool::$plugin_url . 'js/dexie.min.js' );
 	        wp_enqueue_script( 'rw-materialpool-dexie-js', Materialpool::$plugin_url . 'js/materialpool-edit.js' );
@@ -3392,6 +3432,10 @@ add_action( 'wp_footer', function() {
     <script>
         (function(jQuery) {
             jQuery(function() {
+                // FacetWP is only loaded on pages that contain facets.
+                if ( typeof FWP === 'undefined' || typeof FWP_JSON === 'undefined' ) {
+                    return;
+                }
                 FWP.hooks.addFilter('facetwp/ajax_settings', function(settings) {
                     settings.headers = {
                         'X-WP-Nonce': FWP_JSON.nonce
